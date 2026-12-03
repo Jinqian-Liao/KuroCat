@@ -95,6 +95,34 @@ constexpr const wchar_t* VERSION_PROP = L"KuroCatVersion"; // set on the tray ow
 constexpr const wchar_t* TRAY_OWNER_CLASS = L"KuroCatTrayOwnerClass";
 constexpr const wchar_t* OVERLAY_CLASS = L"KuroCatOverlayWindowClass";
 constexpr double FRAME_INTERVAL = 1.0 / 60.0;
+// ---- ProfitCalc buddy patch ------------------------------------------------
+// The pet is shipped next to ProfitCalc.exe: no tray icon, no auto-update, and a
+// single click on the cat opens the calculator.
+constexpr bool SHOW_TRAY_ICON = false;
+
+// Launch ProfitCalc.exe that sits beside KuroCat.exe (or up to three folders up).
+static void launchProfitCalc() {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring base(exePath);
+    size_t slash = base.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) base.resize(slash);
+    const wchar_t* candidates[] = {
+        L"ProfitCalc.exe",
+        L"..\\ProfitCalc.exe",
+        L"..\\..\\ProfitCalc.exe",
+        L"..\\..\\..\\ProfitCalc.exe",
+    };
+    for (const wchar_t* rel : candidates) {
+        std::wstring full = base + L"\\" + rel;
+        if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            ShellExecuteW(nullptr, L"open", full.c_str(), nullptr, base.c_str(), SW_SHOWNORMAL);
+            return;
+        }
+    }
+    ShellExecuteW(nullptr, L"open", L"ProfitCalc.exe", nullptr, base.c_str(), SW_SHOWNORMAL);
+}
+// ---------------------------------------------------------------------------
 // Release page shown when an update cannot be installed automatically. The in-app updater only
 // installs an exe whose SHA-256 matches the digest GitHub publishes for the release asset
 // (see shared/UpdateVerify.hpp); the WorkBuddy mirror is just a faster place to fetch the same bytes.
@@ -128,6 +156,7 @@ enum MenuCmd : UINT {
     CMD_TOGGLE_PET,
     CMD_OBS_OFF,
     CMD_OBS_TRANSPARENT,
+    CMD_OPEN_PROFITCALC,
     CMD_OBS_GREENSCREEN,
     CMD_TOGGLE_OBS_HIDE,
     CMD_TOGGLE_EDIT,
@@ -273,6 +302,8 @@ struct AppState {
     bool isRecreatingHwnd = false;
     bool changelogPending = false;
     HWND menuOwnerHwnd = nullptr; // Non-NOACTIVATE helper window so TrackPopupMenu from tray NEVER fails!
+    ULONGLONG dragStartTick = 0; // ProfitCalc patch: when the press started
+    bool dragMoved = false;      // ProfitCalc patch: cursor left the 3px click zone
     HICON trayIcon = nullptr;
     NOTIFYICONDATAW nid = {};
 
@@ -461,6 +492,7 @@ bool setAutoStartEnabled(bool enable) {
 }
 
 void showTrayBalloon(AppState& app, const wchar_t* title, const wchar_t* body) {
+    if (!SHOW_TRAY_ICON) return; // ProfitCalc patch: nothing to point at without a tray icon
     NOTIFYICONDATAW b = app.nid;
     b.uFlags = NIF_INFO;
     b.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
@@ -976,6 +1008,7 @@ DWORD WINAPI updateCheckThreadProc(LPVOID param) {
 }
 
 bool startAsyncUpdateCheck(HWND notifyHwnd, bool manual, int delayMs = 0) {
+    if (!SHOW_TRAY_ICON) return false; // ProfitCalc patch: never fetch upstream builds
     auto* params = new UpdateCheckThreadParams{ notifyHwnd, manual, delayMs };
     HANDLE hThread = CreateThread(nullptr, 0, updateCheckThreadProc, params, 0, nullptr);
     if (hThread) {
@@ -1126,6 +1159,7 @@ void fillTrayTipText(const AppState& app, wchar_t* buf, size_t cap) {
 }
 
 void registerTrayIcon(AppState& app) {
+    if (!SHOW_TRAY_ICON) return; // ProfitCalc patch: no tray icon
     if (!app.trayIcon) app.trayIcon = createCatTrayIcon();
     app.nid = {};
     app.nid.cbSize = sizeof(app.nid);
@@ -4322,6 +4356,9 @@ void showContextMenu(AppState& app, POINT screenPt) {
         AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, chkTxt.c_str());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_PROFITCALC,
+        tr(L"\U0001F431 \u6253\u5F00 ProfitCalc", L"\U0001F431 Open ProfitCalc", L"\U0001F431 \u041E\u0442\u043A\u0440\u044B\u0442\u044C ProfitCalc"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CMD_QUIT, tr(L"\u9000\u51FA KuroCat", L"Quit KuroCat", L"Выйти из KuroCat"));
 
     HWND menuOwner = app.menuOwnerHwnd ? app.menuOwnerHwnd : app.hwnd;
@@ -4580,6 +4617,9 @@ void showContextMenu(AppState& app, POINT screenPt) {
             break;
         case CMD_BATCH_DELETE_SKINS:
             confirmBatchDeleteSkins(app);
+            break;
+        case CMD_OPEN_PROFITCALC:
+            launchProfitCalc();
             break;
         case CMD_QUIT:
             quitApp(app);
@@ -5191,7 +5231,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->dragMouseButton = 1;
                 app->dragStartCursor = cur;
                 app->dragStartWinOrigin = { wr.left, wr.top };
-                app->physics.setDragging(app->settings.enableDragAnimation, 0.0f);
+                app->dragStartTick = GetTickCount64();
+                app->dragMoved = false;
                 SetCapture(hwnd);
             }
             return 0;
@@ -5282,6 +5323,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 GetCursorPos(&cur);
                 RECT wr = {};
                 wr = catCanvasRect(hwnd);
+                if (!app->dragMoved) {
+                    int tdx = std::abs(cur.x - app->dragStartCursor.x);
+                    int tdy = std::abs(cur.y - app->dragStartCursor.y);
+                    if (tdx <= 3 && tdy <= 3) return 0; // inside the click zone: do not move the pet
+                    app->dragMoved = true;
+                    app->physics.setDragging(app->settings.enableDragAnimation, 0.0f);
+                }
                 int nx = app->dragStartWinOrigin.x + (cur.x - app->dragStartCursor.x);
                 int ny = app->dragStartWinOrigin.y + (cur.y - app->dragStartCursor.y);
                 float stepDx = (float)(nx - wr.left);
@@ -5318,10 +5366,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (app && app->isDragging && app->dragMouseButton != 2) {
+                bool wasMoved = app->dragMoved;
+                ULONGLONG heldMs = GetTickCount64() - app->dragStartTick;
+                POINT upPt = {};
+                GetCursorPos(&upPt);
+                bool nearStart = std::abs(upPt.x - app->dragStartCursor.x) <= 3 &&
+                                 std::abs(upPt.y - app->dragStartCursor.y) <= 3;
                 app->isDragging = false;
                 app->dragMouseButton = 0;
+                app->dragMoved = false;
                 app->physics.setDragging(false);
                 if (GetCapture() == hwnd) ReleaseCapture();
+                if (!wasMoved && nearStart && heldMs <= 350) {
+                    launchProfitCalc(); // a plain click on the cat opens ProfitCalc
+                    return 0;
+                }
                 RECT wr = {};
                 wr = catCanvasRect(hwnd);
                 app->settings.posX = wr.left;
@@ -5955,7 +6014,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // Global shortcut Ctrl+Alt+Shift+P to toggle full click-through anytime!
     if (app.menuOwnerHwnd) {
         RegisterHotKey(app.menuOwnerHwnd, HOTKEY_CLICKTHROUGH_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'P');
-        startAsyncUpdateCheck(app.menuOwnerHwnd, false, 2500);
     }
 
     app.lastTickTime = nowSeconds();
